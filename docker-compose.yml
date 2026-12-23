@@ -1,0 +1,223 @@
+# Frappe Healthcare HMS (Frappe + ERPNext + Healthcare, all version-15)
+# Adapted from official frappe_docker pwd.yml (version-15 branch) for Coolify.
+# Image is pre-built by GitHub Actions (see .github/workflows/build.yml) so the
+# low-RAM VPS never builds it. In Coolify: New Project -> Docker Compose from
+# this public Git repo, set env vars (see .env.example), set the domain on the
+# `frontend` service (port 8080), Deploy. First create-site takes 5-10 minutes.
+#
+# RAM: tuned for a small VPS (1 gunicorn worker, ONE combined queue worker,
+# small MariaDB buffer pool, per-service mem_limits). Expect roughly
+# 1.8-2.8 GB steady-state. Do not remove mem_limits on a shared VPS without
+# checking free RAM first.
+
+x-frappe-image: &frappe_image
+  image: ghcr.io/khansirsaiacademy-byte/frappe-healthcare:v15
+  pull_policy: always
+
+x-sites-volumes: &sites_volumes
+  volumes:
+    - sites:/home/frappe/frappe-bench/sites
+    - logs:/home/frappe/frappe-bench/logs
+
+services:
+  configurator:
+    <<: [*frappe_image, *sites_volumes]
+    restart: "no"
+    entrypoint:
+      - bash
+      - -ec
+    command:
+      - >
+        ls -1 apps > sites/apps.txt;
+        bench set-config -g db_host $$DB_HOST;
+        bench set-config -gp db_port $$DB_PORT;
+        bench set-config -g redis_cache "redis://$$REDIS_CACHE";
+        bench set-config -g redis_queue "redis://$$REDIS_QUEUE";
+        bench set-config -g redis_socketio "redis://$$REDIS_QUEUE";
+        bench set-config -gp socketio_port $$SOCKETIO_PORT;
+        bench set-config -g webserver_host backend;
+        bench set-config -gp webserver_port 8000;
+    environment:
+      DB_HOST: db
+      DB_PORT: "3306"
+      REDIS_CACHE: redis-cache:6379
+      REDIS_QUEUE: redis-queue:6379
+      SOCKETIO_PORT: "9000"
+    depends_on:
+      db:
+        condition: service_healthy
+      redis-cache:
+        condition: service_started
+      redis-queue:
+        condition: service_started
+
+  create-site:
+    <<: [*frappe_image, *sites_volumes]
+    restart: "no"
+    depends_on:
+      configurator:
+        condition: service_completed_successfully
+    entrypoint:
+      - bash
+      - -c
+    environment:
+      SITE_NAME: ${SITE_NAME:-hms.khansirai.cloud}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-change-me-admin-password}
+      DB_ROOT_PASSWORD: ${DB_ROOT_PASSWORD:-change-me-db-root-password}
+    # First run installs ERPNext + Healthcare: 5-10 minutes is normal.
+    # Do not restart/kill it unless a real traceback appears in the logs.
+    command:
+      - >
+        wait-for-it -t 180 db:3306;
+        wait-for-it -t 120 redis-cache:6379;
+        wait-for-it -t 120 redis-queue:6379;
+        export start=`date +%s`;
+        until [[ -n `grep -hs ^ sites/common_site_config.json | jq -r ".db_host // empty"` ]] && \
+          [[ -n `grep -hs ^ sites/common_site_config.json | jq -r ".redis_cache // empty"` ]] && \
+          [[ -n `grep -hs ^ sites/common_site_config.json | jq -r ".redis_queue // empty"` ]];
+        do
+          echo "Waiting for sites/common_site_config.json to be created";
+          sleep 5;
+          if (( `date +%s`-start > 180 )); then
+            echo "could not find sites/common_site_config.json with required keys";
+            exit 1;
+          fi;
+        done;
+        echo "sites/common_site_config.json found";
+        if [ -d "sites/$$SITE_NAME" ]; then
+          echo "Site $$SITE_NAME already exists, skipping creation";
+        else
+          bench new-site --mariadb-user-host-login-scope='%' \
+            --admin-password="$$ADMIN_PASSWORD" \
+            --db-root-username=root \
+            --db-root-password="$$DB_ROOT_PASSWORD" \
+            --install-app erpnext \
+            --set-default "$$SITE_NAME";
+          bench --site "$$SITE_NAME" install-app healthcare;
+          echo "Site $$SITE_NAME created with erpnext + healthcare";
+        fi;
+
+  backend:
+    <<: [*frappe_image, *sites_volumes]
+    restart: unless-stopped
+    mem_limit: 768m
+    environment:
+      GUNICORN_WORKERS: "1"
+      GUNICORN_THREADS: "2"
+      GUNICORN_TIMEOUT: "120"
+    depends_on:
+      configurator:
+        condition: service_completed_successfully
+
+  frontend:
+    <<: [*frappe_image, *sites_volumes]
+    restart: unless-stopped
+    mem_limit: 192m
+    command:
+      - nginx-entrypoint.sh
+    stop_signal: SIGQUIT
+    stop_grace_period: 10s
+    environment:
+      BACKEND: backend:8000
+      # Must match the site directory name (SITE_NAME) exactly.
+      FRAPPE_SITE_NAME_HEADER: ${SITE_NAME:-hms.khansirai.cloud}
+      SOCKETIO: websocket:9000
+      UPSTREAM_REAL_IP_ADDRESS: 127.0.0.1
+      UPSTREAM_REAL_IP_HEADER: X-Forwarded-For
+      UPSTREAM_REAL_IP_RECURSIVE: "off"
+      PROXY_READ_TIMEOUT: 120
+      CLIENT_MAX_BODY_SIZE: 50m
+    expose:
+      - "8080"
+    depends_on:
+      - backend
+      - websocket
+
+  websocket:
+    <<: [*frappe_image, *sites_volumes]
+    restart: unless-stopped
+    mem_limit: 256m
+    command:
+      - node
+      - /home/frappe/frappe-bench/apps/frappe/socketio.js
+    environment:
+      FRAPPE_REDIS_CACHE: redis://redis-cache:6379
+      FRAPPE_REDIS_QUEUE: redis://redis-queue:6379
+    depends_on:
+      configurator:
+        condition: service_completed_successfully
+
+  # ONE combined worker (bench supports comma-separated queues; official
+  # pwd.yml queue-long uses long,default,short). Saves ~300-500 MB vs two.
+  queue:
+    <<: [*frappe_image, *sites_volumes]
+    restart: unless-stopped
+    mem_limit: 640m
+    command:
+      - bench
+      - worker
+      - --queue
+      - long,default,short
+    environment:
+      FRAPPE_REDIS_CACHE: redis://redis-cache:6379
+      FRAPPE_REDIS_QUEUE: redis://redis-queue:6379
+    depends_on:
+      configurator:
+        condition: service_completed_successfully
+
+  scheduler:
+    <<: [*frappe_image, *sites_volumes]
+    restart: unless-stopped
+    mem_limit: 384m
+    command:
+      - bench
+      - schedule
+    depends_on:
+      configurator:
+        condition: service_completed_successfully
+
+  db:
+    image: mariadb:10.6
+    restart: unless-stopped
+    mem_limit: 768m
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      start_period: 10s
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      - --skip-character-set-client-handshake
+      - --innodb-snapshot-isolation=OFF
+      - --innodb-buffer-pool-size=256M
+      - --max-connections=100
+    environment:
+      MYSQL_ROOT_PASSWORD: ${DB_ROOT_PASSWORD:-change-me-db-root-password}
+      MARIADB_ROOT_PASSWORD: ${DB_ROOT_PASSWORD:-change-me-db-root-password}
+    volumes:
+      - db-data:/var/lib/mysql
+
+  redis-cache:
+    image: redis:6.2-alpine
+    restart: unless-stopped
+    mem_limit: 128m
+    command: redis-server --maxmemory 96mb --maxmemory-policy allkeys-lru
+    volumes:
+      - redis-cache-data:/data
+
+  redis-queue:
+    image: redis:6.2-alpine
+    restart: unless-stopped
+    mem_limit: 128m
+    command: redis-server --maxmemory 96mb --maxmemory-policy noeviction
+    volumes:
+      - redis-queue-data:/data
+
+volumes:
+  sites:
+  logs:
+  db-data:
+  redis-cache-data:
+  redis-queue-data:
